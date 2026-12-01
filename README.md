@@ -227,12 +227,14 @@ stars = g3read.g3fast_read(
     ptype=4,
     maxfile=50,
     reduction=10,
+    nthreads=4
 )
 ```
 
 - `path`: Base path of the Gadget file (e.g. `snap_132`, matching files such as `snap_132.0`, `snap_132.1`, etc.).
 - `maxfile`: Maximum number of files to read. The default `-1` reads all matching files.
 - `reduction`: Keep one particle out of every `reduction` particles across the concatenated files. The default `1` reads all particles.
+- `nthreads`: Number of threads used for parallel file reading. The default `1` reads files sequentially.
 
 The function returns a dictionary mapping each requested block name to its concatenated NumPy array.
 
