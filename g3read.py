@@ -26,10 +26,12 @@ import collections
 import os
 import math
 import sys
+import re
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 
-import collections
-
-try: 
+try:
     collectionsAbc = collections.abc
 except AttributeError:
     collectionsAbc = collections
@@ -1615,3 +1617,193 @@ def get_group_base_path(sim_path, snap, snap_prefix='sub_', folder_prefix ='grou
     return get_gadget_base_path(sim_path, snap, snap_prefix=snap_prefix , folder_prefix =folder_prefix, snap_middle=snap_middle,  none_on_error=none_on_error)
 
 
+def g3fast_read(
+    path: str | Path,
+    is_snap: bool,
+    fields: list,
+    ptype: int,
+    maxfile: int = -1,
+    reduction: int = 1,
+    nthreads: int = 1,
+) -> dict:
+    if nthreads > 1:
+        return g3fast_par(path, is_snap, fields, ptype, maxfile, reduction, nthreads)
+    else:
+        return g3fast_ser(path, is_snap, fields, ptype, maxfile, reduction)
+
+
+def g3fast_par(
+    path: str | Path,
+    is_snap: bool,
+    fields: list = None,
+    ptype: int = 0,
+    maxfile: int = -1,
+    reduction: int = 1,
+    nthreads: int = 4,
+) -> dict:
+    if reduction < 1:
+        raise ValueError("reduction must be >= 1")
+    if nthreads < 1:
+        raise ValueError("nthreads must be >= 1")
+
+    base = Path(path)
+    selected_files, file_rows, total_rows = g3fast_getfiles(
+        base, is_snap, ptype, maxfile
+    )
+    if not selected_files:
+        return {}
+
+    filenames = [filename for _, filename in selected_files]
+    n_files = len(filenames)
+    raw_offsets, output_offsets = g3fast_file_offsets(file_rows, reduction)
+    n_selected = (total_rows + reduction - 1) // reduction
+    raw_data = {}
+    allocation_lock = Lock()
+    nthreads = min(nthreads, n_files)
+
+    chunk_indices = np.array_split(np.arange(n_files), nthreads)
+    chunks = []
+    for indices in chunk_indices:
+        indices = indices.tolist()
+        if not indices:
+            continue
+        chunks.append(
+            (
+                [filenames[i] for i in indices],
+                [file_rows[i] for i in indices],
+                [raw_offsets[i] for i in indices],
+                [output_offsets[i] for i in indices],
+            )
+        )
+    with ThreadPoolExecutor(max_workers=nthreads) as executor:
+        futures = []
+        for files_chunk, rows_chunk, raw_offsets_chunk, output_offsets_chunk in chunks:
+            futures.append(
+                executor.submit(
+                    g3fast_read_files,
+                    files_chunk,
+                    rows_chunk,
+                    raw_offsets_chunk,
+                    output_offsets_chunk,
+                    fields,
+                    reduction,
+                    raw_data,
+                    allocation_lock,
+                    n_selected,
+                    is_snap,
+                    ptype,
+                )
+            )
+        for future in futures:
+            future.result()
+    return raw_data
+
+
+def g3fast_ser(
+    path: str | Path,
+    is_snap: bool,
+    fields: list = None,
+    ptype: int = 0,
+    maxfile: int = -1,
+    reduction: int = 1,
+) -> dict:
+    if reduction < 1:
+        raise ValueError("reduction must be >= 1")
+    base = Path(path)
+    selected_files, file_rows, total_rows = g3fast_getfiles(
+        base, is_snap, ptype, maxfile
+    )
+    if not selected_files:
+        return {}
+    filenames = [filename for _, filename in selected_files]
+    raw_offsets, output_offsets = g3fast_file_offsets(file_rows, reduction)
+    n_selected = (total_rows + reduction - 1) // reduction
+    raw_data = {}
+    allocation_lock = Lock()
+    g3fast_read_files(
+        files_chunk=filenames,
+        rows_chunk=file_rows,
+        raw_offsets_chunk=raw_offsets,
+        output_offsets_chunk=output_offsets,
+        fields=fields,
+        reduction=reduction,
+        raw_data=raw_data,
+        allocation_lock=allocation_lock,
+        n_selected_total=n_selected,
+        is_snap=is_snap,
+        ptype=ptype,
+    )
+    return raw_data
+
+
+def g3fast_read_files(
+    files_chunk,
+    rows_chunk,
+    raw_offsets_chunk,
+    output_offsets_chunk,
+    fields,
+    reduction,
+    raw_data,
+    allocation_lock,
+    n_selected_total,
+    is_snap,
+    ptype,
+):
+    for filename, file_rows, raw_offset, output_offset in zip(
+        files_chunk, rows_chunk, raw_offsets_chunk, output_offsets_chunk
+    ):
+        reader = GadgetFile(filename, is_snap=is_snap)
+        result = reader.read_new(fields, ptype)
+        indices = np.arange(file_rows)
+        keep = (indices + raw_offset) % reduction == 0
+        n_keep = int(np.count_nonzero(keep))
+        output_start = output_offset
+        output_stop = output_start + n_keep
+        for name, arr in result.items():
+            if name not in raw_data:
+                with allocation_lock:
+                    if name not in raw_data:
+                        raw_data[name] = np.empty(
+                            (n_selected_total, *arr.shape[1:]),
+                            dtype=arr.dtype,
+                        )
+            raw_data[name][output_start:output_stop] = arr[keep]
+        # print(f"Successfully read: {filename} " f"({file_rows} rows, {n_keep} selected)")
+        del result
+        del reader
+
+
+def g3fast_getfiles(path: str | Path, is_snap: bool, ptype: int, maxfile: int = -1):
+    base = Path(path)
+    pattern = re.compile(rf"^{re.escape(base.name)}(?:\.(\d+))?$")
+    files = []
+    for file in base.parent.iterdir():
+        match = pattern.match(file.name)
+        if match and file.is_file():
+            files.append((int(match.group(1) or 0), str(file)))
+    files.sort(key=lambda item: item[0])
+    selected_files = files[:] if maxfile <= 0 else files[:maxfile]
+    if not selected_files:
+        return [], [], 0
+    file_rows = []
+    for _, filename in selected_files:
+        reader = GadgetFile(filename, is_snap=is_snap)
+        file_rows.append(int(reader.header.npart[ptype]))
+    total_rows = sum(file_rows)
+    return selected_files, file_rows, total_rows
+
+
+def g3fast_file_offsets(file_rows: list[int], reduction: int):
+    raw_offsets = []
+    output_offsets = []
+    raw_offset = 0
+    output_offset = 0
+    for rows in file_rows:
+        raw_offsets.append(raw_offset)
+        output_offsets.append(output_offset)
+        n_keep = (raw_offset + rows + reduction - 1) // reduction - (
+            raw_offset + reduction - 1
+        ) // reduction
+        raw_offset += rows
+        output_offset += n_keep
+    return raw_offsets, output_offsets
