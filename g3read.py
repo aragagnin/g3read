@@ -1648,7 +1648,7 @@ def g3fast_par(
 
     base = Path(path)
     selected_files, file_rows, total_rows = g3fast_getfiles(
-        base, is_snap, ptype, maxfile
+        base, is_snap, ptype, maxfile, nthreads
     )
     if not selected_files:
         return {}
@@ -1773,7 +1773,13 @@ def g3fast_read_files(
         del reader
 
 
-def g3fast_getfiles(path: str | Path, is_snap: bool, ptype: int, maxfile: int = -1):
+def g3fast_getfiles(
+    path: str | Path,
+    is_snap: bool,
+    ptype: int,
+    maxfile: int = -1,
+    nthreads: int = 1,
+):
     base = Path(path)
     pattern = re.compile(rf"^{re.escape(base.name)}(?:\.(\d+))?$")
     files = []
@@ -1785,13 +1791,23 @@ def g3fast_getfiles(path: str | Path, is_snap: bool, ptype: int, maxfile: int = 
     selected_files = files[:] if maxfile <= 0 else files[:maxfile]
     if not selected_files:
         return [], [], 0
-    file_rows = []
-    for _, filename in selected_files:
-        reader = GadgetFile(filename, is_snap=is_snap)
-        file_rows.append(int(reader.header.npart[ptype]))
+    filenames = [filename for _, filename in selected_files]
+    if nthreads > 1:
+        nthreads = min(nthreads, len(filenames))
+        with ThreadPoolExecutor(max_workers=nthreads) as executor:
+            file_rows = list(
+                executor.map(
+                    lambda fname: g3fast_file_rows(fname, is_snap, ptype), filenames
+                )
+            )
+    else:
+        file_rows = [g3fast_file_rows(fname, is_snap, ptype) for fname in filenames]
     total_rows = sum(file_rows)
     return selected_files, file_rows, total_rows
 
+def g3fast_file_rows(filename: str, is_snap: bool, ptype: int) -> int:
+    reader = GadgetFile(filename, is_snap=is_snap)
+    return int(reader.header.npart[ptype])
 
 def g3fast_file_offsets(file_rows: list[int], reduction: int):
     raw_offsets = []
